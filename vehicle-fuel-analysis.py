@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+
+"""Analyse a vehicle fuel log exported from a spreadsheet."""
+
+import argparse
+import csv
+import sys
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+
+LITRES_PER_IMPERIAL_GALLON = Decimal("4.54609")
+
+# Mileage discrepancy thresholds.
+TRIP_MINIMUM_DIFFERENCE = Decimal("10")
+TRIP_PERCENTAGE_DIFFERENCE = Decimal("0.05")
+
+
+@dataclass
+class FuelEntry:
+    date: date
+    mileage: Decimal
+    trip: Decimal | None
+    fuel: Decimal
+    price: Decimal | None
+    fill_type: str
+    csv_line: int
+
+
+@dataclass
+class Issue:
+    level: str
+    line: int
+    message: str
+
+
+def parse_number(value):
+    """Parse a spreadsheet number, returning None for an empty value."""
+    value = value.strip()
+
+    if not value:
+        return None
+
+    value = value.replace(",", "").replace("£", "")
+
+    try:
+        return Decimal(value)
+    except InvalidOperation:
+        return None
+
+
+def parse_date(value):
+    """Parse a UK-format spreadsheet date."""
+    try:
+        return datetime.strptime(value.strip(), "%d/%m/%Y").date()
+    except ValueError:
+        return None
+
+
+def find_header(rows):
+    """Find the CSV header row and return its column mapping."""
+    required = {"date", "mileage", "fuel (ltr)", "price", "type"}
+
+    for index, row in enumerate(rows):
+        headers = [value.strip().lower() for value in row]
+
+        if required.issubset(set(headers)):
+            columns = {}
+
+            for name in required | {"trip"}:
+                if name in headers:
+                    columns[name] = headers.index(name)
+
+            return index, columns
+
+    raise ValueError(
+        "Could not find a header row containing Date, Mileage, "
+        "Fuel (ltr), Price and Type."
+    )
+
+
+def load_csv(filename):
+    """Load and validate the basic structure of the CSV."""
+    entries = []
+    issues = []
+
+    with open(filename, newline="", encoding="utf-8-sig") as csv_file:
+        rows = list(csv.reader(csv_file))
+
+    header_index, columns = find_header(rows)
+
+    for index in range(header_index + 1, len(rows)):
+        row = rows[index]
+        line = index + 1
+
+        if not any(value.strip() for value in row):
+            continue
+
+        def field(name):
+            column = columns.get(name)
+
+            if column is None or column >= len(row):
+                return ""
+
+            return row[column].strip()
+
+        entry_date = parse_date(field("date"))
+        mileage = parse_number(field("mileage"))
+        trip = parse_number(field("trip"))
+        fuel = parse_number(field("fuel (ltr)"))
+        price = parse_number(field("price"))
+        fill_type = field("type").upper()
+
+        invalid = False
+
+        if entry_date is None:
+            issues.append(Issue("ERROR", line, "Missing or invalid date."))
+            invalid = True
+
+        if mileage is None:
+            issues.append(Issue("ERROR", line, "Missing or invalid mileage."))
+            invalid = True
+
+        if fuel is None:
+            issues.append(Issue("ERROR", line, "Missing or invalid fuel quantity."))
+            invalid = True
+        elif fuel <= 0:
+            issues.append(Issue("ERROR", line, "Fuel quantity must be positive."))
+            invalid = True
+
+        if fill_type not in ("F", "P"):
+            issues.append(
+                Issue("ERROR", line, "Missing or invalid fill type; expected F or P.")
+            )
+            invalid = True
+
+        if price is None:
+            issues.append(
+                Issue("WARNING", line, "Missing or invalid fuel price.")
+            )
+        elif price <= 0:
+            issues.append(
+                Issue("WARNING", line, "Fuel price is not positive.")
+            )
+
+        if trip is None:
+            issues.append(
+                Issue("WARNING", line, "Missing or invalid trip-meter reading.")
+            )
+        elif trip < 0:
+            issues.append(
+                Issue("WARNING", line, "Negative trip-meter reading.")
+            )
+
+        if invalid:
+            continue
+
+        entries.append(
+            FuelEntry(
+                date=entry_date,
+                mileage=mileage,
+                trip=trip,
+                fuel=fuel,
+                price=price if price is not None and price > 0 else None,
+                fill_type=fill_type,
+                csv_line=line,
+            )
+        )
+
+    if not entries:
+        raise ValueError("No usable fuel entries were found.")
+
+    return entries, issues
+
+
+def validate_entries(entries, issues):
+    """Check chronology, odometer readings and trip-meter consistency."""
+    ordered = sorted( entries, key=lambda entry: (entry.date, entry.mileage, entry.csv_line),)
+
+    seen = set()
+
+    for entry in ordered:
+        key = (entry.date, entry.mileage)
+
+        if key in seen:
+            issues.append(
+                Issue(
+                    "WARNING",
+                    entry.csv_line,
+                    "Duplicate date and mileage reading.",
+                )
+            )
+
+        seen.add(key)
+
+    for previous, current in zip(ordered, ordered[1:]):
+        distance = current.mileage - previous.mileage
+
+        if distance < 0:
+            issues.append(
+                Issue(
+                    "ERROR",
+                    current.csv_line,
+                    f"Odometer decreased from {previous.mileage} "
+                    f"to {current.mileage}.",
+                )
+            )
+            continue
+
+        if distance == 0:
+            issues.append(
+                Issue(
+                    "WARNING",
+                    current.csv_line,
+                    "No mileage increase since previous entry.",
+                )
+            )
+
+        if current.trip is not None and distance > 0:
+            difference = abs(distance - current.trip)
+            tolerance = max(
+                TRIP_MINIMUM_DIFFERENCE,
+                distance * TRIP_PERCENTAGE_DIFFERENCE,
+            )
+
+            if difference > tolerance:
+                issues.append(
+                    Issue(
+                        "WARNING",
+                        current.csv_line,
+                        f"Trip-meter discrepancy: odometer advanced "
+                        f"{distance} miles, trip meter reports "
+                        f"{current.trip} miles.",
+                    )
+                )
+
+    return ordered
+
+
+def check_full_to_full(entries, issues):
+    """Identify completed full-to-full MPG measurement intervals."""
+    previous_full = None
+    intervals = []
+
+    for entry in entries:
+        if entry.fill_type != "F":
+            continue
+
+        if previous_full is not None:
+            interval_entries = [
+                item
+                for item in entries
+                if previous_full.date < item.date <= entry.date
+                or (
+                    item.date == previous_full.date
+                    and item.csv_line != previous_full.csv_line
+                    and previous_full.date < entry.date
+                )
+            ]
+
+            # Use spreadsheet row identity to avoid counting the starting F.
+            interval_entries = [
+                item
+                for item in entries
+                if (item.date, item.csv_line)
+                > (previous_full.date, previous_full.csv_line)
+                and (item.date, item.csv_line)
+                <= (entry.date, entry.csv_line)
+            ]
+
+            litres = sum(
+                (item.fuel for item in interval_entries),
+                Decimal("0"),
+            )
+
+            distance = entry.mileage - previous_full.mileage
+
+            if distance > 0 and litres > 0:
+                mpg = distance * LITRES_PER_IMPERIAL_GALLON / litres
+
+                intervals.append(
+                    (previous_full, entry, distance, litres, mpg)
+                )
+
+        previous_full = entry
+
+    return intervals
+
+
+def annual_statistics(entries):
+    """Calculate annual statistics using calendar-year boundaries."""
+    years = sorted({entry.date.year for entry in entries})
+    results = []
+
+    for year in years:
+        year_entries = [
+            entry for entry in entries if entry.date.year == year
+        ]
+
+        year_start = date(year, 1, 1)
+
+        before_year = [
+            entry for entry in entries if entry.date < year_start
+        ]
+
+        initial = max(
+            before_year,
+            key=lambda entry: (entry.date, entry.csv_line),
+            default=None,
+        )
+
+        final = max(
+            year_entries,
+            key=lambda entry: (entry.date, entry.csv_line),
+            default=None,
+        )
+
+        litres = sum(
+            (entry.fuel for entry in year_entries),
+            Decimal("0"),
+        )
+
+        prices = [
+            entry.price for entry in year_entries
+            if entry.price is not None
+        ]
+
+        cost = sum(prices, Decimal("0"))
+
+        distance = None
+        mpg = None
+
+        if initial is not None and final is not None:
+            distance = final.mileage - initial.mileage
+
+            if distance > 0 and litres > 0:
+                mpg = (
+                    distance * LITRES_PER_IMPERIAL_GALLON / litres
+                )
+
+        results.append(
+            {
+                "year": year,
+                "initial": initial,
+                "final": final,
+                "distance": distance,
+                "litres": litres,
+                "cost": cost,
+                "mpg": mpg,
+                "entries": year_entries,
+                "missing_prices": len(year_entries) - len(prices),
+            }
+        )
+
+    return results
+
+
+def formula_sum(sheet, column, entries):
+    """Generate a spreadsheet SUM formula for the relevant rows."""
+    row_numbers = sorted(entry.csv_line for entry in entries)
+
+    if not row_numbers:
+        return "=0"
+
+    # Combine adjacent rows into ranges.
+    ranges = []
+    start = previous = row_numbers[0]
+
+    for row in row_numbers[1:]:
+        if row == previous + 1:
+            previous = row
+        else:
+            ranges.append((start, previous))
+            start = previous = row
+
+    ranges.append((start, previous))
+
+    references = []
+
+    for start, end in ranges:
+        if start == end:
+            references.append(f"{sheet}.{column}{start}")
+        else:
+            references.append(
+                f"{sheet}.{column}{start}:{sheet}.{column}{end}"
+            )
+
+    return f"=SUM({','.join(references)})"
+
+
+def print_report(entries, issues, results, intervals, show_formulae, show_mpg, sheet):
+    """Print the analysis report."""
+    errors = [issue for issue in issues if issue.level == "ERROR"]
+    warnings = [issue for issue in issues if issue.level == "WARNING"]
+
+    print()
+    print("FUEL LOG VALIDATION")
+    print("===================")
+    print(f"Usable entries: {len(entries)}")
+    print(f"Errors:         {len(errors)}")
+    print(f"Warnings:       {len(warnings)}")
+
+    for level, title in (
+        ("ERROR", "ERRORS"),
+        ("WARNING", "WARNINGS"),
+    ):
+        selected = [issue for issue in issues if issue.level == level]
+
+        if selected:
+            print()
+            print(title)
+            print("-" * len(title))
+
+            for issue in selected:
+                entry = next(
+                    (item for item in entries if item.csv_line == issue.line),
+                    None,
+                )
+
+                date_text = (
+                    entry.date.strftime("%d/%m/%Y")
+                    if entry else "Unknown date"
+                )
+
+                print(
+                    f"CSV line {issue.line} ({date_text}): "
+                    f"{issue.message}"
+                )
+
+    if show_mpg:
+        print()
+        print("FULL-TO-FULL MPG INTERVALS")
+        print("==========================")
+
+        if not intervals:
+            print("No completed full-to-full intervals found.")
+        else:
+            print(
+                f"{'From':<12} {'To':<12} {'Distance':>10} "
+                f"{'Fuel (L)':>12} {'MPG':>8}"
+            )
+
+            for start, end, distance, litres, mpg in intervals:
+                print(
+                    f"{start.date:%d/%m/%Y}  "
+                    f"{end.date:%d/%m/%Y}  "
+                    f"{distance:>10.1f} "
+                    f"{litres:>12.2f} "
+                    f"{mpg:>8.2f}"
+                )
+
+    print()
+    print("ANNUAL STATISTICS")
+    print("=================")
+
+    print(
+        f"{'Year':<6} {'Initial':>10} {'Final':>10} "
+        f"{'Distance':>10} {'Fuel (L)':>11} "
+        f"{'Cost':>11} {'MPG':>8}"
+    )
+
+    for result in results:
+        initial = result["initial"]
+        final = result["final"]
+
+        initial_value = f"{initial.mileage:.0f}" if initial else "-"
+        final_value = f"{final.mileage:.0f}" if final else "-"
+
+        distance = (
+            f"{result['distance']:.0f}"
+            if result["distance"] is not None else "-"
+        )
+
+        mpg = (
+            f"{result['mpg']:.2f}"
+            if result["mpg"] is not None else "-"
+        )
+
+        print(
+            f"{result['year']:<6} "
+            f"{initial_value:>10} "
+            f"{final_value:>10} "
+            f"{distance:>10} "
+            f"{result['litres']:>11.2f} "
+            f"£{result['cost']:>10.2f} "
+            f"{mpg:>8}"
+        )
+
+        if final is not None and final.fill_type == "P":
+            print(
+                f"  WARNING: {result['year']} ends with a partial fill (P). "
+                "Annual MPG may be affected by the difference in tank contents."
+            )
+
+        if initial is not None and initial.fill_type != "F":
+            print(
+                f"  WARNING: {result['year']} starts from a partial fill (P). "
+                "Annual MPG may be affected by the difference in tank contents."
+            )
+
+        if result["missing_prices"]:
+            print(
+                f"  WARNING: {result['missing_prices']} purchase(s) "
+                "have no usable price; annual expenditure is incomplete."
+            )
+
+        if initial is None:
+            print(
+                f"  WARNING: No mileage reading before {result['year']}; "
+                "annual distance cannot be calculated."
+            )
+
+    if show_formulae:
+        print()
+        print("ANNUAL SPREADSHEET FORMULAE")
+        print("===========================")
+
+        for result in results:
+            initial = result["initial"]
+            final = result["final"]
+            year = result["year"]
+            year_entries = result["entries"]
+
+            print()
+            print(year)
+            print("-" * len(str(year)))
+
+            if initial is not None:
+                print(
+                    f"Initial mileage:       ={sheet}.B{initial.csv_line}"
+                )
+
+            if final is not None:
+                print(
+                    f"Final mileage:         ={sheet}.B{final.csv_line}"
+                )
+
+            if initial is not None and final is not None:
+                print(
+                    f"Distance:              ="
+                    f"{sheet}.B{final.csv_line}-{sheet}.B{initial.csv_line}"
+                )
+
+            print(
+                "Fuel expenditure:      "
+                + formula_sum(sheet, "H", year_entries)
+            )
+
+            print(
+                "Fuel consumption:      "
+                + formula_sum(sheet, "F", year_entries)
+            )
+
+            if initial is not None and final is not None:
+                fuel_formula = formula_sum(sheet, "F", year_entries)
+
+                print(
+                    f"MPG:                   ="
+                    f"({sheet}.B{final.csv_line}-"
+                    f"{sheet}.B{initial.csv_line})*"
+                    f"{LITRES_PER_IMPERIAL_GALLON}/"
+                    f"({fuel_formula[1:]})"
+                )
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Analyse a vehicle fuel-log CSV file."
+    )
+
+    parser.add_argument(
+        "filename",
+        type=Path,
+        help="CSV file exported from the vehicle fuel spreadsheet",
+    )
+
+    parser.add_argument(
+        "--show-formulae",
+        action="store_true",
+        help="Show spreadsheet formulas for annual statistics",
+    )
+
+    parser.add_argument(
+        "--show-mpg",
+        action="store_true",
+        help="Show individual full-to-full MPG intervals",
+    )
+
+    parser.add_argument(
+        "--sheet-name",
+        default="Fuel",
+        help="Spreadsheet worksheet name (default: Fuel)",
+    )
+
+    args = parser.parse_args()
+
+    if not args.filename.is_file():
+        parser.error(f"File not found: {args.filename}")
+
+    try:
+        entries, issues = load_csv(args.filename)
+        entries = validate_entries(entries, issues)
+
+        intervals = check_full_to_full(entries, issues)
+        results = annual_statistics(entries)
+
+        print_report(
+            entries,
+            issues,
+            results,
+            intervals,
+            args.show_formulae,
+            args.show_mpg,
+            args.sheet_name,
+        )
+
+        return 1 if any(issue.level == "ERROR" for issue in issues) else 0
+
+    except (OSError, ValueError, csv.Error) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

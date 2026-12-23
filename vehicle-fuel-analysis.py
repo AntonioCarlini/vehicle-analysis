@@ -117,14 +117,15 @@ def load_csv(filename):
 
         if entry_date is None:
             issues.append(Issue("ERROR", line, "Missing or invalid date."))
-            invalid = True
 
         if mileage is None:
             issues.append(Issue("ERROR", line, "Missing or invalid mileage."))
             invalid = True
 
         if fuel is None:
-            issues.append(Issue("ERROR", line, "Missing or invalid fuel quantity."))
+            issues.append(
+                Issue("ERROR", line, "Missing or invalid fuel quantity.")
+            )
             invalid = True
         elif fuel <= 0:
             issues.append(Issue("ERROR", line, "Fuel quantity must be positive."))
@@ -161,7 +162,7 @@ def load_csv(filename):
             FuelEntry(
                 date=entry_date,
                 mileage=mileage,
-                trip=trip,
+                trip=trip if trip is not None and trip >= 0 else None,
                 fuel=fuel,
                 price=price if price is not None and price > 0 else None,
                 fill_type=fill_type,
@@ -174,37 +175,62 @@ def load_csv(filename):
 
     return entries, issues
 
-
 def validate_entries(entries, issues):
-    """Check chronology, odometer readings and trip-meter consistency."""
-    ordered = sorted( entries, key=lambda entry: (entry.date, entry.mileage, entry.csv_line),)
+    """Check spreadsheet chronology, odometer and trip-meter consistency."""
+
+    # The spreadsheet is newest first. Reverse the CSV row order
+    # to process entries chronologically, from oldest to newest.
+    ordered = sorted(
+        entries,
+        key=lambda entry: entry.csv_line,
+        reverse=True,
+    )
 
     seen = set()
 
     for entry in ordered:
-        key = (entry.date, entry.mileage)
+        if entry.date is not None:
+            key = (entry.date, entry.mileage)
 
-        if key in seen:
+            if key in seen:
+                issues.append(
+                    Issue(
+                        "WARNING",
+                        entry.csv_line,
+                        "Duplicate date and mileage reading.",
+                    )
+                )
+
+            seen.add(key)
+
+    for older, newer in zip(ordered, ordered[1:]):
+
+        # The date should not go backwards as we move forward
+        # through the spreadsheet's chronology.
+        if (
+            older.date is not None
+            and newer.date is not None
+            and newer.date < older.date
+        ):
             issues.append(
                 Issue(
-                    "WARNING",
-                    entry.csv_line,
-                    "Duplicate date and mileage reading.",
+                    "ERROR",
+                    newer.csv_line,
+                    f"Date-order conflict with CSV line {older.csv_line}: "
+                    f"newer entry is dated {newer.date:%d/%m/%Y}, "
+                    f"but older entry is dated {older.date:%d/%m/%Y}.",
                 )
             )
 
-        seen.add(key)
-
-    for previous, current in zip(ordered, ordered[1:]):
-        distance = current.mileage - previous.mileage
+        distance = newer.mileage - older.mileage
 
         if distance < 0:
             issues.append(
                 Issue(
                     "ERROR",
-                    current.csv_line,
-                    f"Odometer decreased from {previous.mileage} "
-                    f"to {current.mileage}.",
+                    newer.csv_line,
+                    f"Odometer decreased in spreadsheet order from "
+                    f"{older.mileage} to {newer.mileage}.",
                 )
             )
             continue
@@ -213,13 +239,13 @@ def validate_entries(entries, issues):
             issues.append(
                 Issue(
                     "WARNING",
-                    current.csv_line,
+                    newer.csv_line,
                     "No mileage increase since previous entry.",
                 )
             )
 
-        if current.trip is not None and distance > 0:
-            difference = abs(distance - current.trip)
+        if newer.trip is not None and distance > 0:
+            difference = abs(distance - newer.trip)
             tolerance = max(
                 TRIP_MINIMUM_DIFFERENCE,
                 distance * TRIP_PERCENTAGE_DIFFERENCE,
@@ -229,10 +255,10 @@ def validate_entries(entries, issues):
                 issues.append(
                     Issue(
                         "WARNING",
-                        current.csv_line,
+                        newer.csv_line,
                         f"Trip-meter discrepancy: odometer advanced "
                         f"{distance} miles, trip meter reports "
-                        f"{current.trip} miles.",
+                        f"{newer.trip} miles.",
                     )
                 )
 
@@ -242,40 +268,25 @@ def validate_entries(entries, issues):
 def check_full_to_full(entries, issues):
     """Identify completed full-to-full MPG measurement intervals."""
     previous_full = None
+    pending_entries = []
     intervals = []
 
     for entry in entries:
-        if entry.fill_type != "F":
+        if previous_full is None:
+            if entry.fill_type == "F":
+                previous_full = entry
+
             continue
 
-        if previous_full is not None:
-            interval_entries = [
-                item
-                for item in entries
-                if previous_full.date < item.date <= entry.date
-                or (
-                    item.date == previous_full.date
-                    and item.csv_line != previous_full.csv_line
-                    and previous_full.date < entry.date
-                )
-            ]
+        pending_entries.append(entry)
 
-            # Use spreadsheet row identity to avoid counting the starting F.
-            interval_entries = [
-                item
-                for item in entries
-                if (item.date, item.csv_line)
-                > (previous_full.date, previous_full.csv_line)
-                and (item.date, item.csv_line)
-                <= (entry.date, entry.csv_line)
-            ]
+        if entry.fill_type == "F":
+            distance = entry.mileage - previous_full.mileage
 
             litres = sum(
-                (item.fuel for item in interval_entries),
+                (item.fuel for item in pending_entries),
                 Decimal("0"),
             )
-
-            distance = entry.mileage - previous_full.mileage
 
             if distance > 0 and litres > 0:
                 mpg = distance * LITRES_PER_IMPERIAL_GALLON / litres
@@ -284,38 +295,38 @@ def check_full_to_full(entries, issues):
                     (previous_full, entry, distance, litres, mpg)
                 )
 
-        previous_full = entry
+            previous_full = entry
+            pending_entries = []
 
     return intervals
 
-
 def annual_statistics(entries):
     """Calculate annual statistics using calendar-year boundaries."""
-    years = sorted({entry.date.year for entry in entries})
+
+    dated_entries = [
+        entry for entry in entries
+        if entry.date is not None
+    ]
+
+    years = sorted({entry.date.year for entry in dated_entries})
     results = []
 
     for year in years:
         year_entries = [
-            entry for entry in entries if entry.date.year == year
+            entry for entry in dated_entries
+            if entry.date.year == year
         ]
 
         year_start = date(year, 1, 1)
 
         before_year = [
-            entry for entry in entries if entry.date < year_start
+            entry for entry in dated_entries
+            if entry.date < year_start
         ]
 
-        initial = max(
-            before_year,
-            key=lambda entry: (entry.date, entry.csv_line),
-            default=None,
-        )
-
-        final = max(
-            year_entries,
-            key=lambda entry: (entry.date, entry.csv_line),
-            default=None,
-        )
+        # Entries are in chronological order.
+        initial = before_year[-1] if before_year else None
+        final = year_entries[-1] if year_entries else None
 
         litres = sum(
             (entry.fuel for entry in year_entries),
@@ -355,7 +366,6 @@ def annual_statistics(entries):
         )
 
     return results
-
 
 def formula_sum(sheet, column, entries):
     """Generate a spreadsheet SUM formula for the relevant rows."""
@@ -421,7 +431,8 @@ def print_report(entries, issues, results, intervals, show_formulae, show_mpg, s
 
                 date_text = (
                     entry.date.strftime("%d/%m/%Y")
-                    if entry else "Unknown date"
+                    if entry and entry.date is not None
+                    else "Unknown date"
                 )
 
                 print(

@@ -20,13 +20,14 @@ TRIP_PERCENTAGE_DIFFERENCE = Decimal("0.05")
 
 @dataclass
 class FuelEntry:
-    date: date
+    date: date | None
     mileage: Decimal
     trip: Decimal | None
     fuel: Decimal
     price: Decimal | None
     fill_type: str
     csv_line: int
+    purchase_info: bool = False
 
 
 @dataclass
@@ -69,7 +70,7 @@ def find_header(rows):
         if required.issubset(set(headers)):
             columns = {}
 
-            for name in required | {"trip"}:
+            for name in required | {"trip", "discount", "forecourt", "notes"}:
                 if name in headers:
                     columns[name] = headers.index(name)
 
@@ -80,6 +81,107 @@ def find_header(rows):
         "Fuel (ltr), Price and Type."
     )
 
+def find_purchase_info_rows(rows, header_index, columns):
+    """Identify likely vehicle-purchase entries containing only date and mileage."""
+
+    def field(row, name):
+        column = columns.get(name)
+
+        if column is None or column >= len(row):
+            return ""
+
+        return row[column].strip()
+
+    dated_rows = []
+    mileage_rows = []
+    candidates = []
+
+    for index in range(header_index + 1, len(rows)):
+        row = rows[index]
+
+        if not any(value.strip() for value in row):
+            continue
+
+        entry_date = parse_date(field(row, "date"))
+        mileage = parse_number(field(row, "mileage"))
+
+        if entry_date is not None:
+            dated_rows.append((index, entry_date))
+
+        if mileage is not None:
+            mileage_rows.append((index, mileage))
+
+        if entry_date is not None and mileage is not None:
+            candidates.append((index, entry_date, mileage))
+
+    purchase_info_lines = set()
+
+    input_fields = (
+        "trip",
+        "fuel (ltr)",
+        "price",
+        "discount",
+        "forecourt",
+        "type",
+        "notes",
+    )
+
+    for index, entry_date, mileage in candidates:
+
+        # Condition B: the immediately following CSV row must be blank.
+        if index + 1 >= len(rows):
+            continue
+
+        if any(value.strip() for value in rows[index + 1]):
+            continue
+
+        # Condition C: no subsequent row may have a valid date.
+        if any(
+            row_index > index
+            for row_index, _ in dated_rows
+        ):
+            continue
+
+        # The entry must contain no other manually entered information.
+        if any(field(rows[index], name) for name in input_fields):
+            continue
+
+        other_dates = [
+            other_date
+            for row_index, other_date in dated_rows
+            if row_index != index
+        ]
+
+        other_mileages = [
+            other_mileage
+            for row_index, other_mileage in mileage_rows
+            if row_index != index
+        ]
+
+        if not other_dates or not other_mileages:
+            continue
+
+        # Condition A: date earlier than at least 90% of other dates.
+        later_dates = sum(
+            other_date > entry_date
+            for other_date in other_dates
+        )
+
+        if later_dates * 10 < len(other_dates) * 9:
+            continue
+
+        # Condition A: mileage lower than at least 90% of other mileages.
+        higher_mileages = sum(
+            other_mileage > mileage
+            for other_mileage in other_mileages
+        )
+
+        if higher_mileages * 10 < len(other_mileages) * 9:
+            continue
+
+        purchase_info_lines.add(index + 1)
+
+    return purchase_info_lines
 
 def load_csv(filename):
     """Load and validate the basic structure of the CSV."""
@@ -90,6 +192,7 @@ def load_csv(filename):
         rows = list(csv.reader(csv_file))
 
     header_index, columns = find_header(rows)
+    purchase_info_lines = find_purchase_info_rows(rows, header_index, columns, )
 
     for index in range(header_index + 1, len(rows)):
         row = rows[index]
@@ -114,6 +217,12 @@ def load_csv(filename):
         fill_type = field("type").upper()
 
         invalid = False
+
+        if line in purchase_info_lines:
+            entries.append(
+                FuelEntry(date=entry_date, mileage=mileage, trip=None, fuel=Decimal("0"), price=None, fill_type="", csv_line=line, purchase_info=True, )
+            )
+            continue
 
         if entry_date is None:
             issues.append(Issue("ERROR", line, "Missing or invalid date."))
@@ -170,9 +279,9 @@ def load_csv(filename):
             )
         )
 
-    if not entries:
+    if not any(not entry.purchase_info for entry in entries):
         raise ValueError("No usable fuel entries were found.")
-
+    
     return entries, issues
 
 def validate_entries(entries, issues):
@@ -272,6 +381,9 @@ def check_full_to_full(entries, issues):
     intervals = []
 
     for entry in entries:
+        if entry.purchase_info:
+            continue
+
         if previous_full is None:
             if entry.fill_type == "F":
                 previous_full = entry
@@ -308,13 +420,23 @@ def annual_statistics(entries):
         if entry.date is not None
     ]
 
-    years = sorted({entry.date.year for entry in dated_entries})
+    years = sorted({
+        entry.date.year
+        for entry in dated_entries
+        if not entry.purchase_info
+    })
+    
     results = []
 
     for year in years:
         year_entries = [
             entry for entry in dated_entries
             if entry.date.year == year
+        ]
+
+        fuel_entries = [
+            entry for entry in year_entries
+            if not entry.purchase_info
         ]
 
         year_start = date(year, 1, 1)
@@ -329,12 +451,12 @@ def annual_statistics(entries):
         final = year_entries[-1] if year_entries else None
 
         litres = sum(
-            (entry.fuel for entry in year_entries),
+            (entry.fuel for entry in fuel_entries),
             Decimal("0"),
         )
 
         prices = [
-            entry.price for entry in year_entries
+            entry.price for entry in fuel_entries
             if entry.price is not None
         ]
 
@@ -360,8 +482,8 @@ def annual_statistics(entries):
                 "litres": litres,
                 "cost": cost,
                 "mpg": mpg,
-                "entries": year_entries,
-                "missing_prices": len(year_entries) - len(prices),
+                "entries": fuel_entries,
+                "missing_prices": len(fuel_entries) - len(prices),
             }
         )
 
@@ -454,9 +576,18 @@ def print_report(entries, issues, results, intervals, show_formulae, show_mpg, s
             )
 
             for start, end, distance, litres, mpg in intervals:
+                start_date = (
+                    start.date.strftime("%d/%m/%Y")
+                    if start.date is not None else "Unknown"
+                )
+                end_date = (
+                    end.date.strftime("%d/%m/%Y")
+                    if end.date is not None else "Unknown"
+                )
+
                 print(
-                    f"{start.date:%d/%m/%Y}  "
-                    f"{end.date:%d/%m/%Y}  "
+                    f"{start_date:<12}  "
+                    f"{end_date:<12}  "
                     f"{distance:>10.1f} "
                     f"{litres:>12.2f} "
                     f"{mpg:>8.2f}"
@@ -505,7 +636,7 @@ def print_report(entries, issues, results, intervals, show_formulae, show_mpg, s
                 "Annual MPG may be affected by the difference in tank contents."
             )
 
-        if initial is not None and initial.fill_type != "F":
+        if initial is not None and initial.fill_type == "P":
             print(
                 f"  WARNING: {result['year']} starts from a partial fill (P). "
                 "Annual MPG may be affected by the difference in tank contents."

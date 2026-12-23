@@ -4,17 +4,17 @@
 
 import argparse
 import csv
+import itertools
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-
 LITRES_PER_IMPERIAL_GALLON = Decimal("4.54609")
 
 # Mileage discrepancy thresholds.
-TRIP_MINIMUM_DIFFERENCE = Decimal("10")
+TRIP_MINIMUM_DIFFERENCE = Decimal(10)
 TRIP_PERCENTAGE_DIFFERENCE = Decimal("0.05")
 
 
@@ -81,6 +81,7 @@ def find_header(rows):
         "Fuel (ltr), Price and Type."
     )
 
+
 def find_purchase_info_rows(rows, header_index, columns):
     """Identify likely vehicle-purchase entries containing only date and mileage."""
 
@@ -127,7 +128,6 @@ def find_purchase_info_rows(rows, header_index, columns):
     )
 
     for index, entry_date, mileage in candidates:
-
         # Condition B: the immediately following CSV row must be blank.
         if index + 1 >= len(rows):
             continue
@@ -136,10 +136,7 @@ def find_purchase_info_rows(rows, header_index, columns):
             continue
 
         # Condition C: no subsequent row may have a valid date.
-        if any(
-            row_index > index
-            for row_index, _ in dated_rows
-        ):
+        if any(row_index > index for row_index, _ in dated_rows):
             continue
 
         # The entry must contain no other manually entered information.
@@ -147,9 +144,7 @@ def find_purchase_info_rows(rows, header_index, columns):
             continue
 
         other_dates = [
-            other_date
-            for row_index, other_date in dated_rows
-            if row_index != index
+            other_date for row_index, other_date in dated_rows if row_index != index
         ]
 
         other_mileages = [
@@ -162,18 +157,14 @@ def find_purchase_info_rows(rows, header_index, columns):
             continue
 
         # Condition A: date earlier than at least 90% of other dates.
-        later_dates = sum(
-            other_date > entry_date
-            for other_date in other_dates
-        )
+        later_dates = sum(other_date > entry_date for other_date in other_dates)
 
         if later_dates * 10 < len(other_dates) * 9:
             continue
 
         # Condition A: mileage lower than at least 90% of other mileages.
         higher_mileages = sum(
-            other_mileage > mileage
-            for other_mileage in other_mileages
+            other_mileage > mileage for other_mileage in other_mileages
         )
 
         if higher_mileages * 10 < len(other_mileages) * 9:
@@ -182,6 +173,7 @@ def find_purchase_info_rows(rows, header_index, columns):
         purchase_info_lines.add(index + 1)
 
     return purchase_info_lines
+
 
 def load_csv(filename):
     """Load and validate the basic structure of the CSV."""
@@ -192,7 +184,19 @@ def load_csv(filename):
         rows = list(csv.reader(csv_file))
 
     header_index, columns = find_header(rows)
-    purchase_info_lines = find_purchase_info_rows(rows, header_index, columns, )
+    purchase_info_lines = find_purchase_info_rows(
+        rows,
+        header_index,
+        columns,
+    )
+
+    def field(row, name):
+        column = columns.get(name)
+
+        if column is None or column >= len(row):
+            return ""
+
+        return row[column].strip()
 
     for index in range(header_index + 1, len(rows)):
         row = rows[index]
@@ -201,26 +205,27 @@ def load_csv(filename):
         if not any(value.strip() for value in row):
             continue
 
-        def field(name):
-            column = columns.get(name)
-
-            if column is None or column >= len(row):
-                return ""
-
-            return row[column].strip()
-
-        entry_date = parse_date(field("date"))
-        mileage = parse_number(field("mileage"))
-        trip = parse_number(field("trip"))
-        fuel = parse_number(field("fuel (ltr)"))
-        price = parse_number(field("price"))
-        fill_type = field("type").upper()
+        entry_date = parse_date(field(row, "date"))
+        mileage = parse_number(field(row, "mileage"))
+        trip = parse_number(field(row, "trip"))
+        fuel = parse_number(field(row, "fuel (ltr)"))
+        price = parse_number(field(row, "price"))
+        fill_type = field(row, "type").upper()
 
         invalid = False
 
         if line in purchase_info_lines:
             entries.append(
-                FuelEntry(date=entry_date, mileage=mileage, trip=None, fuel=Decimal("0"), price=None, fill_type="", csv_line=line, purchase_info=True, )
+                FuelEntry(
+                    date=entry_date,
+                    mileage=mileage,
+                    trip=None,
+                    fuel=Decimal(0),
+                    price=None,
+                    fill_type="",
+                    csv_line=line,
+                    purchase_info=True,
+                )
             )
             continue
 
@@ -232,9 +237,7 @@ def load_csv(filename):
             invalid = True
 
         if fuel is None:
-            issues.append(
-                Issue("ERROR", line, "Missing or invalid fuel quantity.")
-            )
+            issues.append(Issue("ERROR", line, "Missing or invalid fuel quantity."))
             invalid = True
         elif fuel <= 0:
             issues.append(Issue("ERROR", line, "Fuel quantity must be positive."))
@@ -247,22 +250,16 @@ def load_csv(filename):
             invalid = True
 
         if price is None:
-            issues.append(
-                Issue("WARNING", line, "Missing or invalid fuel price.")
-            )
+            issues.append(Issue("WARNING", line, "Missing or invalid fuel price."))
         elif price <= 0:
-            issues.append(
-                Issue("WARNING", line, "Fuel price is not positive.")
-            )
+            issues.append(Issue("WARNING", line, "Fuel price is not positive."))
 
         if trip is None:
             issues.append(
                 Issue("WARNING", line, "Missing or invalid trip-meter reading.")
             )
         elif trip < 0:
-            issues.append(
-                Issue("WARNING", line, "Negative trip-meter reading.")
-            )
+            issues.append(Issue("WARNING", line, "Negative trip-meter reading."))
 
         if invalid:
             continue
@@ -281,8 +278,9 @@ def load_csv(filename):
 
     if not any(not entry.purchase_info for entry in entries):
         raise ValueError("No usable fuel entries were found.")
-    
+
     return entries, issues
+
 
 def validate_entries(entries, issues):
     """Check spreadsheet chronology, odometer and trip-meter consistency."""
@@ -312,8 +310,7 @@ def validate_entries(entries, issues):
 
             seen.add(key)
 
-    for older, newer in zip(ordered, ordered[1:]):
-
+    for older, newer in itertools.pairwise(ordered):
         # The date should not go backwards as we move forward
         # through the spreadsheet's chronology.
         if (
@@ -397,54 +394,39 @@ def check_full_to_full(entries, issues):
 
             litres = sum(
                 (item.fuel for item in pending_entries),
-                Decimal("0"),
+                Decimal(0),
             )
 
             if distance > 0 and litres > 0:
                 mpg = distance * LITRES_PER_IMPERIAL_GALLON / litres
 
-                intervals.append(
-                    (previous_full, entry, distance, litres, mpg)
-                )
+                intervals.append((previous_full, entry, distance, litres, mpg))
 
             previous_full = entry
             pending_entries = []
 
     return intervals
 
+
 def annual_statistics(entries):
     """Calculate annual statistics using calendar-year boundaries."""
 
-    dated_entries = [
-        entry for entry in entries
-        if entry.date is not None
-    ]
+    dated_entries = [entry for entry in entries if entry.date is not None]
 
-    years = sorted({
-        entry.date.year
-        for entry in dated_entries
-        if not entry.purchase_info
-    })
-    
+    years = sorted(
+        {entry.date.year for entry in dated_entries if not entry.purchase_info}
+    )
+
     results = []
 
     for year in years:
-        year_entries = [
-            entry for entry in dated_entries
-            if entry.date.year == year
-        ]
+        year_entries = [entry for entry in dated_entries if entry.date.year == year]
 
-        fuel_entries = [
-            entry for entry in year_entries
-            if not entry.purchase_info
-        ]
+        fuel_entries = [entry for entry in year_entries if not entry.purchase_info]
 
         year_start = date(year, 1, 1)
 
-        before_year = [
-            entry for entry in dated_entries
-            if entry.date < year_start
-        ]
+        before_year = [entry for entry in dated_entries if entry.date < year_start]
 
         # Entries are in chronological order.
         initial = before_year[-1] if before_year else None
@@ -452,15 +434,12 @@ def annual_statistics(entries):
 
         litres = sum(
             (entry.fuel for entry in fuel_entries),
-            Decimal("0"),
+            Decimal(0),
         )
 
-        prices = [
-            entry.price for entry in fuel_entries
-            if entry.price is not None
-        ]
+        prices = [entry.price for entry in fuel_entries if entry.price is not None]
 
-        cost = sum(prices, Decimal("0"))
+        cost = sum(prices, Decimal(0))
 
         distance = None
         mpg = None
@@ -469,9 +448,7 @@ def annual_statistics(entries):
             distance = final.mileage - initial.mileage
 
             if distance > 0 and litres > 0:
-                mpg = (
-                    distance * LITRES_PER_IMPERIAL_GALLON / litres
-                )
+                mpg = distance * LITRES_PER_IMPERIAL_GALLON / litres
 
         results.append(
             {
@@ -488,6 +465,7 @@ def annual_statistics(entries):
         )
 
     return results
+
 
 def formula_sum(sheet, column, entries):
     """Generate a spreadsheet SUM formula for the relevant rows."""
@@ -515,9 +493,7 @@ def formula_sum(sheet, column, entries):
         if start == end:
             references.append(f"{sheet}.{column}{start}")
         else:
-            references.append(
-                f"{sheet}.{column}{start}:{sheet}.{column}{end}"
-            )
+            references.append(f"{sheet}.{column}{start}:{sheet}.{column}{end}")
 
     return f"=SUM({','.join(references)})"
 
@@ -557,10 +533,7 @@ def print_report(entries, issues, results, intervals, show_formulae, show_mpg, s
                     else "Unknown date"
                 )
 
-                print(
-                    f"CSV line {issue.line} ({date_text}): "
-                    f"{issue.message}"
-                )
+                print(f"CSV line {issue.line} ({date_text}): {issue.message}")
 
     if show_mpg:
         print()
@@ -571,18 +544,17 @@ def print_report(entries, issues, results, intervals, show_formulae, show_mpg, s
             print("No completed full-to-full intervals found.")
         else:
             print(
-                f"{'From':<12} {'To':<12} {'Distance':>10} "
-                f"{'Fuel (L)':>12} {'MPG':>8}"
+                f"{'From':<12} {'To':<12} {'Distance':>10} {'Fuel (L)':>12} {'MPG':>8}"
             )
 
             for start, end, distance, litres, mpg in intervals:
                 start_date = (
                     start.date.strftime("%d/%m/%Y")
-                    if start.date is not None else "Unknown"
+                    if start.date is not None
+                    else "Unknown"
                 )
                 end_date = (
-                    end.date.strftime("%d/%m/%Y")
-                    if end.date is not None else "Unknown"
+                    end.date.strftime("%d/%m/%Y") if end.date is not None else "Unknown"
                 )
 
                 print(
@@ -611,14 +583,10 @@ def print_report(entries, issues, results, intervals, show_formulae, show_mpg, s
         final_value = f"{final.mileage:.0f}" if final else "-"
 
         distance = (
-            f"{result['distance']:.0f}"
-            if result["distance"] is not None else "-"
+            f"{result['distance']:.0f}" if result["distance"] is not None else "-"
         )
 
-        mpg = (
-            f"{result['mpg']:.2f}"
-            if result["mpg"] is not None else "-"
-        )
+        mpg = f"{result['mpg']:.2f}" if result["mpg"] is not None else "-"
 
         print(
             f"{result['year']:<6} "
@@ -670,14 +638,10 @@ def print_report(entries, issues, results, intervals, show_formulae, show_mpg, s
             print("-" * len(str(year)))
 
             if initial is not None:
-                print(
-                    f"Initial mileage:       ={sheet}.B{initial.csv_line}"
-                )
+                print(f"Initial mileage:       ={sheet}.B{initial.csv_line}")
 
             if final is not None:
-                print(
-                    f"Final mileage:         ={sheet}.B{final.csv_line}"
-                )
+                print(f"Final mileage:         ={sheet}.B{final.csv_line}")
 
             if initial is not None and final is not None:
                 print(
@@ -685,15 +649,9 @@ def print_report(entries, issues, results, intervals, show_formulae, show_mpg, s
                     f"{sheet}.B{final.csv_line}-{sheet}.B{initial.csv_line}"
                 )
 
-            print(
-                "Fuel expenditure:      "
-                + formula_sum(sheet, "H", year_entries)
-            )
+            print("Fuel expenditure:      " + formula_sum(sheet, "H", year_entries))
 
-            print(
-                "Fuel consumption:      "
-                + formula_sum(sheet, "F", year_entries)
-            )
+            print("Fuel consumption:      " + formula_sum(sheet, "F", year_entries))
 
             if initial is not None and final is not None:
                 fuel_formula = formula_sum(sheet, "F", year_entries)
@@ -708,9 +666,7 @@ def print_report(entries, issues, results, intervals, show_formulae, show_mpg, s
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Analyse a vehicle fuel-log CSV file."
-    )
+    parser = argparse.ArgumentParser(description="Analyse a vehicle fuel-log CSV file.")
 
     parser.add_argument(
         "filename",
